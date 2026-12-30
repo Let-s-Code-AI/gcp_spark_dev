@@ -58,7 +58,8 @@ gcp_spark/
 │       └── observability/   ← OpenTelemetry Collector, Grafana na Cloud Run
 └── scripts/
     ├── word_count.py        ← przykładowy job PySpark
-    └── submit_job.sh        ← skrypt do uruchomienia joba
+    ├── submit_job.sh        ← skrypt do uruchomienia joba
+    └── setup_oidc.sh        ← konfiguracja CI: konto GCP, OIDC, sekrety GitHub
 ```
 
 ## Wymagania wstępne
@@ -182,6 +183,29 @@ Wersje (collector, biblioteki OpenTelemetry, obraz Grafany) są przypięte w `lo
 ## CI/CD
 
 Projekt zawiera przykład pipeline GitHub Actions (`github_actions_prezentacja.md`). Backend Terraform state na GCS — bucket i prefix przekazywane przez `-backend-config` w CI.
+
+### Konfiguracja CI na własnym projekcie
+
+Potrzebujesz własnego projektu GCP z włączonymi płatnościami i rolą Owner oraz zainstalowanych `gcloud` i `gh`. Zrób fork tego repo, sklonuj **swój fork** i w jego katalogu uruchom:
+
+```bash
+gcloud auth login
+gh auth login
+./scripts/setup_oidc.sh <PROJECT_ID>
+```
+
+Skrypt tworzy konto pipeline'u, bucket na state oraz pulę i providera OIDC, a potem ustawia w forku cztery sekrety:
+
+| Sekret | Wartość |
+|---|---|
+| `GCP_PROJECT_ID` | ID projektu |
+| `TF_STATE_BUCKET` | `<PROJECT_ID>-tfstate` (bez `gs://`) |
+| `WIF_SERVICE_ACCOUNT` | `github-terraform@<PROJECT_ID>.iam.gserviceaccount.com` |
+| `WIF_PROVIDER` | `projects/<NUMER>/locations/global/workloadIdentityPools/github-pool/providers/github-provider` |
+
+Na koniec włącz workflow w zakładce **Actions** forka (GitHub domyślnie je w forkach wyłącza) i uruchom **Terraform CI/CD**. Skrypt można bezpiecznie uruchomić ponownie, jeśli coś przerwało go w połowie.
+
+> Konto pipeline'u dostaje szerokie role (`editor`, `projectIamAdmin`, `run.admin`, `storage.admin`), bo Terraform sam nadaje uprawnienia. Używaj osobnego projektu szkoleniowego.
 
 ### Wykrywanie driftu
 
