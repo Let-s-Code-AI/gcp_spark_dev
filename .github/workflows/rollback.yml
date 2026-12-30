@@ -1,0 +1,210 @@
+name: Terraform Rollback
+
+# Przywraca infrastrukturę do kodu z wcześniejszego commita z main.
+# Nie cofa pliku state ani kodu na main: po rollbacku trzeba zrobić `git revert`,
+# inaczej następny apply z terraform.yml przywróci wycofaną zmianę.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Commit (SHA) lub tag z main, do którego wracamy"
+        type: string
+        required: true
+      run_apply:
+        description: "Wykonaj rollback (bez zaznaczenia: tylko plan)"
+        type: boolean
+        default: false
+      allow_bucket_delete:
+        description: "Pozwól usunąć buckety GCS razem z zawartością"
+        type: boolean
+        default: false
+
+env:
+  TF_VERSION: "1.9.0"
+
+permissions:
+  contents: read
+  id-token: write # wymagane do Workload Identity Federation
+
+defaults:
+  run:
+    shell: bash # włącza pipefail
+    working-directory: terraform
+
+jobs:
+  # ── 1. Plan z kodu docelowego commita ──────────────────────────────────────
+  plan:
+    name: Rollback Plan
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # pełna historia, żeby znaleźć docelowy commit
+
+      # Tylko commity z historii main, żeby nie wdrożyć kodu, który nie był
+      # zmergowany.
+      - name: Resolve target commit
+        id: target
+        working-directory: .
+        env:
+          TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          if ! sha="$(git rev-parse --verify --quiet --end-of-options "${TARGET_REF}^{commit}")"; then
+            echo "::error::Nie ma takiego commita ani taga: ${TARGET_REF}"
+            exit 1
+          fi
+          if [ "$sha" = "$(git rev-parse HEAD)" ]; then
+            echo "::error::To aktualny commit na main. Użyj workflow Terraform CI/CD."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$sha" HEAD; then
+            echo "::error::Commit ${sha} nie należy do historii main."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git checkout --quiet --detach "$sha"
+          git log -1 --oneline
+
+      - name: Authenticate to GCP (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # czysty stdout dla `terraform show -json`
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=terraform/state"
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: |
+          terraform plan -no-color \
+            -var="project_id=${{ secrets.GCP_PROJECT_ID }}" \
+            -out=rollback.tfplan
+          terraform show -json rollback.tfplan > "$RUNNER_TEMP/plan.json"
+
+      - name: Summarize plan
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          changes="$(jq -r '.resource_changes[]?
+            | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+            | "| \(.change.actions | join(" + ")) | `\(.address)` |"' "$RUNNER_TEMP/plan.json")"
+          {
+            echo "## Rollback do \`${SHA:0:7}\`"
+            echo
+            git log -1 --format='%s (%ci)'
+            echo
+            if [ -n "$changes" ]; then
+              echo "| Akcja | Zasób |"
+              echo "|---|---|"
+              echo "$changes"
+            else
+              echo "Brak zmian: infrastruktura odpowiada już temu commitowi."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Buckety mają force_destroy = true, więc ich usunięcie kasuje też dane,
+      # a tych rollback już nie odtworzy.
+      - name: Block bucket deletion
+        if: ${{ !inputs.allow_bucket_delete }}
+        env:
+          RUN_APPLY: ${{ inputs.run_apply }}
+        run: |
+          buckets="$(jq -r '.resource_changes[]?
+            | select(.type == "google_storage_bucket" and (.change.actions | index("delete")))
+            | "- `\(.address)`"' "$RUNNER_TEMP/plan.json")"
+          if [ -z "$buckets" ]; then
+            exit 0
+          fi
+          {
+            echo
+            echo "**Uwaga: plan usuwa buckety razem z zawartością:**"
+            echo
+            echo "$buckets"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RUN_APPLY" = "true" ]; then
+            echo "::error::Plan usuwa buckety GCS. Zaznacz allow_bucket_delete, jeśli to zamierzone."
+            exit 1
+          fi
+          echo "::warning::Plan usuwa buckety GCS. Apply będzie wymagał allow_bucket_delete."
+
+      - name: Upload plan artifact
+        if: inputs.run_apply
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-tfplan
+          path: terraform/rollback.tfplan
+          retention-days: 1
+
+  # ── 2. Apply zapisanego planu ──────────────────────────────────────────────
+  apply:
+    name: Rollback Apply
+    runs-on: ubuntu-latest
+    needs: plan
+    if: inputs.run_apply
+    environment: production
+
+    steps:
+      # Ten sam commit co w planie: apply czyta z dysku skrypty modułów
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="prefix=terraform/state"
+
+      # gcloud jest potrzebny skryptowi z local-exec w module observability
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rollback-tfplan
+          path: terraform
+
+      # Bez `terraform refresh` przed apply, tak jak w terraform.yml: refresh
+      # unieważnia zapisany plan ("Saved plan is stale").
+      - name: Terraform Apply
+        run: terraform apply -auto-approve rollback.tfplan
+
+      - name: Remind about revert
+        run: |
+          {
+            echo "## Rollback wykonany"
+            echo
+            echo "Kod na main nadal zawiera wycofaną zmianę. Zrób \`git revert\` i PR,"
+            echo "zanim ktoś uruchomi apply w Terraform CI/CD."
+          } >> "$GITHUB_STEP_SUMMARY"

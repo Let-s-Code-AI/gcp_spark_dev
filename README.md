@@ -216,6 +216,33 @@ Workflow `.github/workflows/drift.yml` codziennie (i na żądanie z zakładki Ac
 
 Usunięcie klastra przez `idle_delete_ttl` jest traktowane jako stan oczekiwany i nie otwiera issue.
 
+### Rollback
+
+Workflow `.github/workflows/rollback.yml` (**Terraform Rollback**) przywraca infrastrukturę do kodu z wcześniejszego commita z `main`.
+
+1. Znajdź ostatni dobry commit, czyli uruchomienie, w którym job **Terraform Apply** jest zielony (samo „success” może oznaczać tylko plan):
+
+   ```bash
+   gh run list --workflow terraform.yml --branch main --status success
+   gh run view <ID> --json headSha,jobs --jq '.headSha, (.jobs[] | "\(.name): \(.conclusion)")'
+   ```
+
+2. Uruchom sam plan i przejrzyj listę zmian w podsumowaniu uruchomienia:
+
+   ```bash
+   gh workflow run rollback.yml --ref main -f target_ref=<SHA>
+   ```
+
+3. Wykonaj rollback:
+
+   ```bash
+   gh workflow run rollback.yml --ref main -f target_ref=<SHA> -f run_apply=true
+   ```
+
+4. Wycofaj zmianę także w kodzie (`git revert` i PR do `main`). Bez tego następny apply w **Terraform CI/CD** wdroży ją ponownie.
+
+Rollback nie odtwarza danych. Jeśli plan usuwa bucket GCS, apply jest blokowany, dopóki nie zaznaczysz `allow_bucket_delete`. Jeśli klaster zdążył się sam wyłączyć, rollback utworzy go na nowo.
+
 ## Materiały szkoleniowe
 
 - `prezentacja.md` — slajdy szkolenia: Terraform, GCP, architektura Spark, demo

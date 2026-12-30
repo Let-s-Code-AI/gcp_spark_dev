@@ -68,6 +68,10 @@ Nowa zmienna konfigurowalna przechodzi przez: `terraform/variables.tf` → przek
 
 Codziennie (cron) i na żądanie (`workflow_dispatch`) robi `terraform plan -refresh-only -lock=false` i utrzymuje jedno issue z etykietą `drift`: tworzy je, aktualizuje i zamyka, gdy drift zniknie. Niczego nie naprawia i nie zapisuje state. Drift na `google_dataproc_cluster` jest pomijany (filtr `jq` w ostatnim kroku), bo klaster kasuje się sam po `idle_delete_ttl`.
 
+### Rollback (`.github/workflows/rollback.yml`)
+
+Ręczny (`workflow_dispatch`, tylko z `main`): robi plan z kodu commita `target_ref`, który musi należeć do historii `main`, a z `run_apply` wykonuje zapisany plan w environment `production`. Nie cofa pliku state ani kodu — po rollbacku potrzebny jest `git revert` na `main`. Plan usuwający `google_storage_bucket` blokuje apply bez `allow_bucket_delete`, bo buckety mają `force_destroy = true`.
+
 ## Znane niespójności
 
 - README podaje `idle_delete_ttl = 3600s`; w kodzie (`modules/dataproc/main.tf`) jest `7200s`.
