@@ -122,6 +122,23 @@ resource "google_storage_bucket_iam_member" "grafana_provisioning_viewer" {
   member = "serviceAccount:${google_service_account.grafana.email}"
 }
 
+# Nowe konto serwisowe działa w IAM dopiero po chwili. Bez tej przerwy Cloud Run
+# nie dostaje tokenu, montowanie wolumenu GCS się nie udaje, a apply kończy się
+# mylącym błędem "container failed to start and listen on the port".
+# Czeka tylko przy pierwszym apply i po odtworzeniu konta.
+resource "terraform_data" "wait_for_grafana_iam" {
+  triggers_replace = google_service_account.grafana.unique_id
+
+  provisioner "local-exec" {
+    command = "sleep 60"
+  }
+
+  depends_on = [
+    google_storage_bucket_iam_member.grafana_provisioning_viewer,
+    google_project_iam_member.grafana_monitoring_viewer,
+  ]
+}
+
 resource "google_cloud_run_v2_service" "grafana" {
   name     = "grafana-${var.env}"
   project  = var.project_id
@@ -217,6 +234,7 @@ resource "google_cloud_run_v2_service" "grafana" {
     google_storage_bucket_object.grafana_provisioning,
     google_storage_bucket_iam_member.grafana_provisioning_viewer,
     google_project_iam_member.grafana_monitoring_viewer,
+    terraform_data.wait_for_grafana_iam,
   ]
 }
 
